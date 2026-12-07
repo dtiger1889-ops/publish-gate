@@ -104,6 +104,38 @@ class GateTest(unittest.TestCase):
         self.assertEqual(sh(self.repo, "diff", "--cached", "--name-only"), "notes.md")
         self.assertNotIn("GIT_INDEX_FILE", pg.GIT_ENV)
 
+    def test_staging_during_the_scan_survives_the_index_sync(self):
+        self.first_publish()
+        self.write("README.md", "A tool. Now better.\n")
+        real_check = pg.run_check
+
+        def check_then_other_program_stages(*args, **kw):
+            result = real_check(*args, **kw)
+            self.write("README.md", "theirs\n")
+            subprocess.run(["git", "-C", str(self.repo), "add", "README.md"], check=True,
+                           env={k: v for k, v in pg.os.environ.items() if k != "GIT_INDEX_FILE"})
+            return result
+
+        pg.run_check = check_then_other_program_stages
+        try:
+            code, out = self.run_gate("publish", "--paths", "README.md", "-m", "docs", "--reviewed")
+        finally:
+            pg.run_check = real_check
+        self.assertEqual(code, pg.EXIT_CLEAN, out)
+        self.assertEqual(sh(self.repo, "show", ":README.md"), "theirs")  # their staging kept
+        self.assertEqual(sh(self.repo, "show", "HEAD:README.md"), "A tool. Now better.")
+        self.assertIn("left as it is", out)
+
+    def test_existing_index_file_setting_is_restored(self):
+        own = str((self.repo / ".git" / "index").resolve())
+        pg.GIT_ENV["GIT_INDEX_FILE"] = own
+        try:
+            code, _ = self.run_gate("publish", "--paths", ".", "-m", "first", "--first-publish")
+            self.assertEqual(code, pg.EXIT_REVIEW)
+            self.assertEqual(pg.GIT_ENV.get("GIT_INDEX_FILE"), own)
+        finally:
+            pg.GIT_ENV.pop("GIT_INDEX_FILE", None)
+
     def test_publish_leaves_index_matching_the_new_commit(self):
         self.first_publish()
         self.write("README.md", "A tool. Now better.\n")

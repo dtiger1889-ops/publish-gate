@@ -931,6 +931,40 @@ def assert_one_destination(repo: Path, remote: str) -> None:
                       "and must push to that same one place. Remove the extra or differing push URL")
 
 
+def scope_entries(repo: Path, scopes: list) -> dict:
+    """path -> (mode, blob) for the index entries under the published paths."""
+    out = {}
+    for rec in git(repo, "ls-files", "-s", "-z", "--", *[s or "." for s in scopes]).split(b"\0"):
+        if rec:
+            meta, path = rec.split(b"\t", 1)
+            mode, sha, _stage = meta.split()
+            out[fsdecode(path)] = (mode.decode(), sha.decode())
+    return out
+
+
+def sync_own_index(repo: Path, old_head: str | None, new_head: str, scopes: list, before: dict) -> None:
+    """Bring the repo's own index up to the new commit for the paths it changed, but only where
+    nothing else staged that path while the run went on; those are left as they are and listed."""
+    if old_head:
+        raw = git(repo, "diff", "--no-renames", "--name-only", "-z", old_head, new_head)
+    else:
+        raw = git(repo, "ls-tree", "-r", "-z", "--name-only", new_head)
+    changed = [fsdecode(p) for p in raw.split(b"\0") if p]
+    now = scope_entries(repo, scopes)
+    touched = [p for p in changed if now.get(p) != before.get(p)]
+    safe = [p for p in changed if now.get(p) == before.get(p)]
+    if safe:
+        env = dict(GIT_ENV, GIT_LITERAL_PATHSPECS="1")
+        listing = b"\0".join(p.encode("utf-8", errors="surrogateescape") for p in safe) + b"\0"
+        if subprocess.run(["git", "-C", str(repo), "reset", "--quiet", new_head, "--pathspec-from-file=-",
+                           "--pathspec-file-nul"], input=listing, env=env,
+                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode != 0:
+            print("warning: the index still shows the published paths as changed; run: git reset -- <paths>")
+    if touched:
+        print("note: something else staged these paths during the run; their staging was left as it is:\n    "
+              + "\n    ".join(touched))
+
+
 def publish_locked(repo: Path, cfg: dict, a, scopes: list) -> int:
     branch = current_branch(repo)
     if a.branch and a.branch != branch:
@@ -961,8 +995,10 @@ def publish_locked(repo: Path, cfg: dict, a, scopes: list) -> int:
     # written until the commit exists, so a failed `git add`, a refusal or a review stop has nothing to
     # roll back, and staging another program does meanwhile is never overwritten.
     head = head_sha(repo)
+    own_before = scope_entries(repo, scopes)  # the repo's own index, to spot staging done while we run
     private_index = Path(git_text(repo, "rev-parse", "--absolute-git-dir")) / f"publish-gate-index-{os.getpid()}"
     private_index.unlink(missing_ok=True)
+    prior_index = GIT_ENV.get("GIT_INDEX_FILE")
     GIT_ENV["GIT_INDEX_FILE"] = str(private_index)
     try:
         if head:
@@ -988,15 +1024,15 @@ def publish_locked(repo: Path, cfg: dict, a, scopes: list) -> int:
         if has_change:
             git(repo, "commit", "--quiet", "-m", a.message)
     finally:
-        GIT_ENV.pop("GIT_INDEX_FILE", None)
+        if prior_index is None:
+            GIT_ENV.pop("GIT_INDEX_FILE", None)
+        else:
+            GIT_ENV["GIT_INDEX_FILE"] = prior_index
         private_index.unlink(missing_ok=True)
 
     new_head = head_sha(repo)
     if has_change:
-        # Bring only the published paths of the repo's own index up to the new commit.
-        if subprocess.run(["git", "-C", str(repo), "reset", "--quiet", new_head, "--", *[s or "." for s in scopes]],
-                          env=GIT_ENV, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode != 0:
-            print("warning: the index still shows the published paths as changed; run: git reset -- <paths>")
+        sync_own_index(repo, head, new_head, scopes, own_before)
     # ALL parents, not just the first: a hook could add a merge parent carrying unchecked history
     parents = git_text(repo, "rev-list", "--parents", "-n", "1", new_head).split()[1:]
     expected_parents = [head] if head else []
