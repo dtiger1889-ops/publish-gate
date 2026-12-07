@@ -950,16 +950,50 @@ def sync_own_index(repo: Path, old_head: str | None, new_head: str, scopes: list
     else:
         raw = git(repo, "ls-tree", "-r", "-z", "--name-only", new_head)
     changed = [fsdecode(p) for p in raw.split(b"\0") if p]
-    now = scope_entries(repo, scopes)
-    touched = [p for p in changed if now.get(p) != before.get(p)]
-    safe = [p for p in changed if now.get(p) == before.get(p)]
-    if safe:
-        env = dict(GIT_ENV, GIT_LITERAL_PATHSPECS="1")
-        listing = b"\0".join(p.encode("utf-8", errors="surrogateescape") for p in safe) + b"\0"
-        if subprocess.run(["git", "-C", str(repo), "reset", "--quiet", new_head, "--pathspec-from-file=-",
-                           "--pathspec-file-nul"], input=listing, env=env,
-                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode != 0:
-            print("warning: the index still shows the published paths as changed; run: git reset -- <paths>")
+    index = Path(GIT_ENV.get("GIT_INDEX_FILE") or git_text(repo, "rev-parse", "--path-format=absolute",
+                                                           "--git-path", "index"))
+    lock = Path(str(index) + ".lock")
+    stale = "warning: the index still shows the published paths as changed; run: git reset -- <paths>"
+    # Hold git's own index lock from the comparison to the write, so a program staging meanwhile fails
+    # with "index.lock exists" instead of having its staging replaced.
+    try:
+        # O_BINARY: on Windows a text-mode descriptor would rewrite newline bytes and corrupt the index
+        fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_BINARY", 0))
+    except FileExistsError:
+        print("note: another program holds the index lock; the index was left as it is")
+        print(stale)
+        return
+    scratch = Path(str(index) + f".publish-gate-{os.getpid()}")
+    touched = []
+    own_lock = True
+    try:
+        now = scope_entries(repo, scopes)
+        touched = [p for p in changed if now.get(p) != before.get(p)]
+        safe = [p for p in changed if now.get(p) == before.get(p)]
+        written = False
+        if safe:
+            if index.exists():
+                shutil.copyfile(index, scratch)
+            env = dict(GIT_ENV, GIT_LITERAL_PATHSPECS="1", GIT_INDEX_FILE=str(scratch))
+            listing = b"\0".join(p.encode("utf-8", errors="surrogateescape") for p in safe) + b"\0"
+            if subprocess.run(["git", "-C", str(repo), "reset", "--quiet", new_head, "--pathspec-from-file=-",
+                               "--pathspec-file-nul"], input=listing, env=env,
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0:
+                os.write(fd, scratch.read_bytes())
+                written = True
+            else:
+                print(stale)
+        os.close(fd)
+        fd = None
+        if written:
+            os.replace(lock, index)
+            own_lock = False  # renamed into place; a lock file appearing now is someone else's
+    finally:
+        if fd is not None:
+            os.close(fd)
+        if own_lock:
+            lock.unlink(missing_ok=True)
+        scratch.unlink(missing_ok=True)
     if touched:
         print("note: something else staged these paths during the run; their staging was left as it is:\n    "
               + "\n    ".join(touched))

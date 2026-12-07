@@ -126,6 +126,28 @@ class GateTest(unittest.TestCase):
         self.assertEqual(sh(self.repo, "show", "HEAD:README.md"), "A tool. Now better.")
         self.assertIn("left as it is", out)
 
+    def test_index_lock_held_by_another_program_leaves_index_alone(self):
+        self.first_publish()
+        self.write("README.md", "A tool. Now better.\n")
+        lock = self.repo / ".git" / "index.lock"
+        real_check = pg.run_check
+
+        def check_then_lock(*args, **kw):
+            result = real_check(*args, **kw)
+            lock.write_bytes(b"")  # another program starts writing the index
+            return result
+
+        pg.run_check = check_then_lock
+        try:
+            code, out = self.run_gate("publish", "--paths", "README.md", "-m", "docs", "--reviewed")
+        finally:
+            pg.run_check = real_check
+        self.assertEqual(code, pg.EXIT_CLEAN, out)
+        self.assertIn("holds the index lock", out)
+        self.assertTrue(lock.exists())  # theirs, not removed
+        lock.unlink()
+        self.assertEqual(sh(self.repo, "show", ":README.md"), "A tool.")  # index untouched
+
     def test_existing_index_file_setting_is_restored(self):
         own = str((self.repo / ".git" / "index").resolve())
         pg.GIT_ENV["GIT_INDEX_FILE"] = own
