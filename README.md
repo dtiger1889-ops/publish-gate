@@ -72,6 +72,17 @@ Python 3.9 or newer and git. No packages.
 pip install git+https://github.com/dtiger1889-ops/publish-gate
 ```
 
+On Windows, to keep it separate from your other Python packages, install it into a virtual environment. In PowerShell, from a folder outside your projects:
+
+```
+python -m venv publish-gate-venv
+$env:PATH = "$PWD\publish-gate-venv\Scripts;$env:PATH"
+pip install git+https://github.com/dtiger1889-ops/publish-gate
+publish-gate selftest
+```
+
+The `PATH` line applies to that PowerShell window only. In a new window, run it again from the same folder before using `publish-gate`. This route needs a Windows Python (from python.org or the Microsoft Store): the Python that comes with MSYS2 builds the environment without a `Scripts` folder, and `pip` and `publish-gate` are then not found.
+
 Or copy `publish_gate.py` anywhere and run it with `python publish_gate.py`. Optional: install gitleaks and exiftool for stronger secret and metadata coverage.
 
 Then make your denylist. It is the most personal file you own, so it lives outside every repo: by default `~/.publish-gate/denylist.txt`, or wherever the `PUBLISH_GATE_DENYLIST` environment variable points. One entry per line, matched case-insensitively anywhere in a line; lines starting with `#` are ignored. Put in what a stranger could use to find you: full name and its variants, usernames, street, workplace, the names of people in your life, project codenames. `denylist.example.txt` shows the format. A missing or empty denylist makes a run UNVERIFIABLE unless you pass `--no-denylist` on purpose.
