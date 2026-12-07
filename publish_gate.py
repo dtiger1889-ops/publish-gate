@@ -957,20 +957,18 @@ def publish_locked(repo: Path, cfg: dict, a, scopes: list) -> int:
     if outside:
         raise Refused("scope lock: these changed paths are outside --paths:\n    " + "\n    ".join(outside))
 
-    saved_tree = git_text(repo, "write-tree")
-    staged_tree = None
-
-    def restore():
-        # Undo only our own staging: if the index changed under us, leave it and say so.
-        if staged_tree and git_text(repo, "write-tree", check=False) != staged_tree:
-            print("warning: the index changed during this run; it was left as it is")
-            return
-        git(repo, "read-tree", saved_tree, check=False)
-
+    # Stage, check and commit in a private index built from HEAD. The repo's own index is never
+    # written until the commit exists, so a failed `git add`, a refusal or a review stop has nothing to
+    # roll back, and staging another program does meanwhile is never overwritten.
+    head = head_sha(repo)
+    private_index = Path(git_text(repo, "rev-parse", "--absolute-git-dir")) / f"publish-gate-index-{os.getpid()}"
+    private_index.unlink(missing_ok=True)
+    GIT_ENV["GIT_INDEX_FILE"] = str(private_index)
     try:
+        if head:
+            git(repo, "read-tree", head)
         git(repo, "add", "-A", "--", *[s or "." for s in scopes])
         staged_tree = git_text(repo, "write-tree")
-        head = head_sha(repo)
         head_tree = git_text(repo, "rev-parse", "HEAD^{tree}") if head else None
         has_change = staged_tree != head_tree
         if not has_change and head == remote_sha:
@@ -981,22 +979,24 @@ def publish_locked(repo: Path, cfg: dict, a, scopes: list) -> int:
         print("== check ==")
         report.print()
         if report.exit_code() != EXIT_CLEAN:
-            restore()
             return report.exit_code()
         if not a.reviewed:
             review(repo, since, against_index=True)
-            restore()
             return EXIT_REVIEW
         if git_text(repo, "write-tree") != staged_tree:
-            restore()
-            raise Refused("the index changed after it was checked; nothing was committed")
-    except BaseException:
-        restore()
-        raise
+            raise Refused("the staged tree changed after it was checked; nothing was committed")
+        if has_change:
+            git(repo, "commit", "--quiet", "-m", a.message)
+    finally:
+        GIT_ENV.pop("GIT_INDEX_FILE", None)
+        private_index.unlink(missing_ok=True)
 
-    if has_change:
-        git(repo, "commit", "--quiet", "-m", a.message)
     new_head = head_sha(repo)
+    if has_change:
+        # Bring only the published paths of the repo's own index up to the new commit.
+        if subprocess.run(["git", "-C", str(repo), "reset", "--quiet", new_head, "--", *[s or "." for s in scopes]],
+                          env=GIT_ENV, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode != 0:
+            print("warning: the index still shows the published paths as changed; run: git reset -- <paths>")
     # ALL parents, not just the first: a hook could add a merge parent carrying unchecked history
     parents = git_text(repo, "rev-list", "--parents", "-n", "1", new_head).split()[1:]
     expected_parents = [head] if head else []

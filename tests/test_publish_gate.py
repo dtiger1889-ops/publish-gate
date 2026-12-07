@@ -83,6 +83,34 @@ class GateTest(unittest.TestCase):
         self.assertEqual(code, pg.EXIT_REFUSED)
         self.assertIn("secret-notes.md", out)
 
+    def test_failed_add_keeps_staging_another_program_did_meanwhile(self):
+        self.first_publish()
+        self.write("README.md", "changed\n")
+        real_git = pg.git
+
+        def flaky_git(repo, *args, **kw):
+            if args and args[0] == "add":
+                self.write("notes.md", "theirs\n")
+                sh(self.repo, "add", "notes.md")  # another program, on the repo's own index
+                raise pg.Refused("git add failed partway")
+            return real_git(repo, *args, **kw)
+
+        pg.git = flaky_git
+        try:
+            code, out = self.run_gate("publish", "--paths", "README.md", "-m", "x", "--reviewed")
+        finally:
+            pg.git = real_git
+        self.assertEqual(code, pg.EXIT_REFUSED, out)
+        self.assertEqual(sh(self.repo, "diff", "--cached", "--name-only"), "notes.md")
+        self.assertNotIn("GIT_INDEX_FILE", pg.GIT_ENV)
+
+    def test_publish_leaves_index_matching_the_new_commit(self):
+        self.first_publish()
+        self.write("README.md", "A tool. Now better.\n")
+        code, out = self.run_gate("publish", "--paths", "README.md", "-m", "docs", "--reviewed")
+        self.assertEqual(code, pg.EXIT_CLEAN, out)
+        self.assertEqual(sh(self.repo, "status", "--porcelain"), "")
+
     def test_denylist_hit_in_content_blocks_and_restores_index(self):
         self.write("about.md", "Made by jane q realname.\n")
         code, out = self.run_gate("publish", "--paths", ".", "-m", "x", "--first-publish", "--reviewed")
